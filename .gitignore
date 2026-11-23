@@ -2,3 +2,6 @@ build/
 *.exe
 *.o
 .vscode/
+counter
+counter.log
+counter.state

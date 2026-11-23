@@ -19,6 +19,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <wchar.h>
+#include <direct.h>
 #include <share.h>
 #else
 #include <unistd.h>
@@ -40,7 +41,7 @@ enum { RELEASE = -1, TRY_LOCK, WAIT_LOCK };
 
 typedef struct {
     uint32_t pid;
-    uint32_t started;
+    uint32_t started; 
 } ChildSlot;
 
 typedef struct {
@@ -65,6 +66,7 @@ typedef struct {
     char executable[PATH_MAX];
 #endif
 } App;
+
 
 static void system_error(const char *operation)
 {
@@ -93,7 +95,6 @@ static void thread_check(int error)
 }
 #endif
 
-/* Каждый байт файла используется как отдельная блокировка. */
 static int file_lock(App *app, int byte, int operation)
 {
 #ifdef _WIN32
@@ -138,7 +139,6 @@ static int file_lock(App *app, int byte, int operation)
     return 0;
 }
 
-/* Мьютекс защищает потоки, файловая блокировка — процессы. */
 static void lock_data(App *app)
 {
 #ifdef _WIN32
@@ -177,9 +177,7 @@ static void sleep_ms(unsigned duration)
 #ifdef _WIN32
     Sleep(duration);
 #else
-    struct timespec delay = {
-        duration / 1000,
-        (long)(duration % 1000) * 1000000L
+    struct timespec delay = {duration / 1000, (long)(duration % 1000) * 1000000L
     };
     while (nanosleep(&delay, &delay) == -1) {
         if (errno != EINTR)
@@ -188,7 +186,6 @@ static void sleep_ms(unsigned duration)
 #endif
 }
 
-/* Вызывается под блокировкой данных; fflush также защищён. */
 static void write_log(App *app, const char *event)
 {
     int year, month, day, hour, minute, second, ms;
@@ -221,12 +218,43 @@ static void write_log(App *app, const char *event)
 
     if (fprintf(app->log,
                 "%04d-%02d-%02d %02d:%02d:%02d.%03d "
-                "pid=%" PRIu32 " event=%s counter=%" PRId64 "\n",
+                "pid=%" PRIu32 " event=%s\n",
                 year, month, day, hour, minute, second, ms,
-                app->pid, event, app->shared->counter) < 0 ||
+                app->pid, event) < 0 ||
         fflush(app->log) == EOF)
         library_error("write log");
 }
+
+#ifndef _WIN32
+static void find_executable(const char *program, char *result)
+{
+    if (strchr(program, '/')) {
+        if (!realpath(program, result))
+            system_error("realpath");
+        return;
+    }
+
+    const char *dir = getenv("PATH");
+    while (dir) {
+        const char *end = strchr(dir, ':');
+        size_t length = end ? (size_t)(end - dir) : strlen(dir);
+        char candidate[PATH_MAX];
+        if (length + strlen(program) + 2 <= sizeof(candidate)) {
+            if (length)
+                snprintf(candidate, sizeof(candidate), "%.*s/%s", (int)length, dir, program);
+            else
+                strcpy(candidate, program);
+            struct stat info;
+            if (stat(candidate, &info) == 0 && S_ISREG(info.st_mode) &&
+                access(candidate, X_OK) == 0 && realpath(candidate, result))
+                return;
+        }
+        dir = end ? end + 1 : NULL;
+    }
+    fputs("Cannot locate executable in PATH\n", stderr);
+    exit(EXIT_FAILURE);
+}
+#endif
 
 static void open_app(App *app, const char *program)
 {
@@ -241,6 +269,13 @@ static void open_app(App *app, const char *program)
     if (!length || length >= MAX_PATH)
         system_error("GetModuleFileNameW");
 
+    wchar_t *name = wcsrchr(app->executable, L'\\') + 1;
+    wchar_t first = *name;
+    *name = L'\0';
+    if (_wchdir(app->executable) != 0)
+        library_error("chdir");
+    *name = first;
+
     app->file = CreateFileW(
         L"counter.state", GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
@@ -253,12 +288,13 @@ static void open_app(App *app, const char *program)
     if (!GetFileSizeEx(app->file, &size))
         system_error("GetFileSizeEx");
 
-    if (size.QuadPart == 0) {
+    int new_state = size.QuadPart == 0;
+    if (new_state) {
         size.QuadPart = sizeof(Shared);
         if (!SetFilePointerEx(app->file, size, NULL, FILE_BEGIN) ||
             !SetEndOfFile(app->file))
             system_error("resize state");
-    } else if (size.QuadPart != (LONGLONG)sizeof(Shared)) {
+    } else if (size.QuadPart != (LONGLONG)sizeof(Shared)) { 
         fputs("Invalid counter.state size\n", stderr);
         exit(EXIT_FAILURE);
     }
@@ -272,13 +308,20 @@ static void open_app(App *app, const char *program)
         app->mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared));
     if (!app->shared)
         system_error("MapViewOfFile");
+    if (new_state)
+        memset(app->shared, 0, sizeof(*app->shared));
 
     app->log = _fsopen("counter.log", "a", _SH_DENYNO);
 #else
     thread_check(pthread_mutex_init(&app->mutex, NULL));
     app->pid = (uint32_t)getpid();
-    if (!realpath(program, app->executable))
-        system_error("realpath");
+    find_executable(program, app->executable);
+    char *name = strrchr(app->executable, '/') + 1;
+    char first = *name;
+    *name = '\0';
+    if (chdir(app->executable) == -1)
+        system_error("chdir");
+    *name = first;
 
     app->file = open("counter.state", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (app->file == -1)
@@ -335,7 +378,6 @@ static void close_app(App *app)
 #endif
 }
 
-/* Проверяем созданную копию, ещё не захватившую свою блокировку. */
 static int process_exists(uint32_t pid)
 {
 #ifdef _WIN32
@@ -365,7 +407,20 @@ static int process_exists(uint32_t pid)
 #endif
 }
 
-/* Получаем статус ребёнка; в POSIX это также предотвращает зомби. */
+static void log_slot(App *app, int index, const char *event, const char *message)
+{
+    char entry[192];
+    snprintf(entry, sizeof(entry), "%s child=%d child_pid=%" PRIu32 " message=\"%s\"",
+             event, index + 1, app->shared->children[index].pid, message);
+    write_log(app, entry);
+}
+
+static void release_slot(App *app, int index)
+{
+    log_slot(app, index, "SLOT_RELEASED", "Child process finished. Slot is free.");
+    app->shared->children[index] = (ChildSlot){0};
+}
+
 static int collect_child(App *app, int index, int wait)
 {
     if (!app->children[index])
@@ -411,14 +466,13 @@ static int collect_child(App *app, int index, int wait)
     }
 #endif
     app->children[index] = 0;
-    if (!success) {
-        lock_data(app);
+    lock_data(app);
+    if (!success)
         write_log(app, index == 0 ? "CHILD1_FAILED" : "CHILD2_FAILED");
-        unlock_data(app);
-    }
+    release_slot(app, index);
+    unlock_data(app);
     return 1;
 }
-
 static void spawn_child(App *app, int index)
 {
     int finished = collect_child(app, index, 0);
@@ -431,13 +485,16 @@ static void spawn_child(App *app, int index)
 
     int pending = slot->pid && !slot->started && process_exists(slot->pid);
     if (!finished || !free_slot || pending) {
-        write_log(app, index == 0 ?
-                  "SKIP_CHILD1_RUNNING" : "SKIP_CHILD2_RUNNING");
+        log_slot(app, index, index == 0 ? "SKIP_CHILD1_RUNNING" : "SKIP_CHILD2_RUNNING",
+                 "Slot is busy. Skipping this launch.");
         unlock_data(app);
         return;
     }
 
-    /* Ребёнок прочитает свой PID после освобождения DATA_LOCK. */
+    if (slot->pid)
+        release_slot(app, index);
+
+
 #ifdef _WIN32
     wchar_t command[32];
     int length = swprintf(command, 32, L"counter --child %d", index + 1);
@@ -474,7 +531,6 @@ static void spawn_child(App *app, int index)
         return;
     }
     if (pid == 0) {
-        /* После fork многопоточного процесса сразу выполняем exec. */
         execl(app->executable, app->executable,
               "--child", index == 0 ? "1" : "2", (char *)NULL);
         _exit(127);
@@ -483,10 +539,10 @@ static void spawn_child(App *app, int index)
     slot->pid = (uint32_t)pid;
     slot->started = 0;
 #endif
-    // write_log(app, index == 0 ? "SPAWN_CHILD1" : "SPAWN_CHILD2");
+    log_slot(app, index, index == 0 ? "SPAWN_CHILD1" : "SPAWN_CHILD2",
+             "Child process created. Slot reserved.");
     unlock_data(app);
 }
-
 static int run_child(App *app, int index)
 {
     lock_data(app);
@@ -499,7 +555,8 @@ static int run_child(App *app, int index)
         unlock_data(app);
         return EXIT_FAILURE;
     }
-    slot->started = 1;
+    slot->started = 1;//если успещно выставляет =1
+    log_slot(app, index, "SLOT_ACQUIRED", "Child process acquired its slot.");
 
     int64_t value = app->shared->counter;
     int overflow = index == 0 ? value > INT64_MAX - 10 :
@@ -510,16 +567,15 @@ static int run_child(App *app, int index)
         fputs("Counter operation would overflow int64_t\n", stderr);
     } else {
         app->shared->counter = index == 0 ? value + 10 : value * 2;
-        // write_log(app, index == 0 ? "ADD10" : "MULTIPLY2");
+        write_log(app, index == 0 ? "ADD10" : "MULTIPLY2");
     }
     unlock_data(app);
 
     if (index == 1 && !overflow) {
-        /* Пока копия спит, другие процессы могут менять счётчик. */
         sleep_ms(CHILD_DELAY_MS);
         lock_data(app);
         app->shared->counter /= 2;
-        // write_log(app, "DIVIDE2");
+        write_log(app, "DIVIDE2");
         unlock_data(app);
     }
 
@@ -538,7 +594,7 @@ static void *timer_thread(void *argument)
     App *app = argument;
     int leader = 0;
     uint64_t next_tick = milliseconds() + TICK_MS;
-    uint64_t next_log = 0, next_spawn = 0;
+    uint64_t next_log = 0, next_spawn = 0; 
 
     while (!atomic_load(&app->stop)) {
         uint64_t now = milliseconds();
@@ -547,13 +603,12 @@ static void *timer_thread(void *argument)
             leader = 1;
             next_log = now + LOG_MS;
             next_spawn = now + SPAWN_MS;
-            // lock_data(app);
-            // write_log(app, "LEADER");
-            // unlock_data(app);
+            lock_data(app);
+            write_log(app, "LEADER");
+            unlock_data(app);
         }
 
         if (now >= next_tick) {
-            /* Учитываем задержки планировщика ОС. */
             uint64_t ticks = (now - next_tick) / TICK_MS + 1;
             next_tick += ticks * TICK_MS;
             lock_data(app);
@@ -574,13 +629,15 @@ static void *timer_thread(void *argument)
             if (now >= next_log) {
                 next_log += ((now - next_log) / LOG_MS + 1) * LOG_MS;
                 lock_data(app);
-                write_log(app, "COUNTER");
+                char entry[64];
+                snprintf(entry, sizeof(entry), "COUNTER counter=%" PRId64, app->shared->counter);
+                write_log(app, entry);
                 unlock_data(app);
             }
             if (now >= next_spawn) {
                 next_spawn += ((now - next_spawn) / SPAWN_MS + 1) * SPAWN_MS;
                 for (int i = 0; i < 2; ++i)
-                    spawn_child(app, i);
+                    spawn_child(app, i);// 0 1
             }
         }
 
@@ -595,7 +652,6 @@ static void *timer_thread(void *argument)
             sleep_ms((unsigned)(deadline - now));
     }
 
-    /* До окончания своих копий ведущий сохраняет блокировку. */
     for (int i = 0; i < 2; ++i)
         collect_child(app, i, 1);
 
@@ -647,7 +703,7 @@ static int run_main(App *app)
         }
         lock_data(app);
         app->shared->counter = (int64_t)value;
-        // write_log(app, "SET");
+        write_log(app, "SET");
         unlock_data(app);
     }
 
@@ -670,6 +726,7 @@ static int run_main(App *app)
     unlock_data(app);
     return input_error ? EXIT_FAILURE : EXIT_SUCCESS;
 }
+
 
 int main(int argc, char **argv)
 {
