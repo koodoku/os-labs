@@ -36,18 +36,21 @@ enum {
     SPAWN_MS = 3000, CHILD_DELAY_MS = 2000
 };
 
+// Файловые блокировки нужны, чтобы разные процессы по очереди изменяли общий счётчик, выбирали одного ведущего и проверяли, занята ли дочерняя копия.
+
+// Мьютекс нужен внутри одного процесса, чтобы поток ввода и поток таймера по очереди меняли счётчик. Пока один поток работает со счётчиком, второй ждёт.
 enum { DATA_LOCK, LEADER_LOCK, CHILD1_LOCK, CHILD2_LOCK };
-enum { RELEASE = -1, TRY_LOCK, WAIT_LOCK };
+enum { RELEASE = -1, TRY_LOCK, WAIT_LOCK };//waitждёт освобождения,TRY_LOCK сразу сообщает, удалось ли занять блокировку.RELEASEосвобождает е
 
 typedef struct {
     uint32_t pid;
-    uint32_t started; 
+    uint32_t started; //признак того, что дочерний процесс уже получил управление и занял своё место
 } ChildSlot;
 
 typedef struct {
     int64_t counter;
-    ChildSlot children[2];
-} Shared;
+    ChildSlot children[2];//сведения о двух дочерних копиях
+} Shared;//содержит то, что должны видеть все процессы
 
 typedef struct {
     Shared *shared;
@@ -65,9 +68,9 @@ typedef struct {
     pthread_mutex_t mutex;
     char executable[PATH_MAX];
 #endif
-} App;
+} App;//App содержит данные одного процесса. У каждого экземпляра свои PID, открытый журнал, флаг остановки, мьютекс и путь к исполняемому файлу. Поле app->shared указывает на общие данные.
 
-
+// обрабатывает ошибки системных вызовов, стандартной библиотеки C и потоков POSIX, выводя сообщение в stderr и завершая программу с кодом EXIT_FAILURE при ошибке.
 static void system_error(const char *operation)
 {
 #ifdef _WIN32
@@ -95,6 +98,7 @@ static void thread_check(int error)
 }
 #endif
 
+/*защита общего счтчика*/ 
 static int file_lock(App *app, int byte, int operation)
 {
 #ifdef _WIN32
@@ -139,6 +143,7 @@ static int file_lock(App *app, int byte, int operation)
     return 0;
 }
 
+/* Мьютекс защищает потоки, файловая блокировка — процессы*/
 static void lock_data(App *app)
 {
 #ifdef _WIN32
@@ -159,7 +164,7 @@ static void unlock_data(App *app)
 #endif
 }
 
-static uint64_t milliseconds(void)
+static uint64_t milliseconds(void)//измеряет ход времени для таймера
 {
 #ifdef _WIN32
     return GetTickCount64();
@@ -172,10 +177,10 @@ static uint64_t milliseconds(void)
 #endif
 }
 
-static void sleep_ms(unsigned duration)
+static void sleep_ms(unsigned duration)//приостанавливает текущий поток на заданное число миллисекунд
 {
 #ifdef _WIN32
-    Sleep(duration);
+    Sleep(duration);//приостанавливает вызывающий поток на заданный интервал
 #else
     struct timespec delay = {duration / 1000, (long)(duration % 1000) * 1000000L
     };
@@ -186,7 +191,7 @@ static void sleep_ms(unsigned duration)
 #endif
 }
 
-static void write_log(App *app, const char *event)
+static void write_log(App *app, const char *event)//записывает в журнал местную дату и время с точностью до миллисекунд, PID процесса и описание события.
 {
     int year, month, day, hour, minute, second, ms;
 
@@ -221,12 +226,13 @@ static void write_log(App *app, const char *event)
                 "pid=%" PRIu32 " event=%s\n",
                 year, month, day, hour, minute, second, ms,
                 app->pid, event) < 0 ||
-        fflush(app->log) == EOF)
+        fflush(app->log) == EOF)//cтрока сразу появилась в файле
         library_error("write log");
 }
 
+/* Все экземпляры одного исполняемого файла используют одну папку и подключаем счетчик */
 #ifndef _WIN32
-static void find_executable(const char *program, char *result)
+static void find_executable(const char *program, char *result)//определяет полный путь к исполняемому файлу и сохраняет его в result
 {
     if (strchr(program, '/')) {
         if (!realpath(program, result))
@@ -256,7 +262,7 @@ static void find_executable(const char *program, char *result)
 }
 #endif
 
-static void open_app(App *app, const char *program)
+static void open_app(App *app, const char *program)//подготавливает процесс к работе — сохраняет его PID, настраивает блокировки, переходит в папку программы, подключает общий счётчик из counter.state и открывает counter.log.
 {
     atomic_init(&app->stop, 0);
 
@@ -265,7 +271,7 @@ static void open_app(App *app, const char *program)
     InitializeCriticalSection(&app->mutex);
     app->pid = GetCurrentProcessId();
 
-    DWORD length = GetModuleFileNameW(NULL, app->executable, MAX_PATH);
+    DWORD length = GetModuleFileNameW(NULL, app->executable, MAX_PATH);//ищем папку программы то есть возвр полный путь
     if (!length || length >= MAX_PATH)
         system_error("GetModuleFileNameW");
 
@@ -289,7 +295,7 @@ static void open_app(App *app, const char *program)
         system_error("GetFileSizeEx");
 
     int new_state = size.QuadPart == 0;
-    if (new_state) {
+    if (new_state) {// для нового пустого фалй stae уст размер
         size.QuadPart = sizeof(Shared);
         if (!SetFilePointerEx(app->file, size, NULL, FILE_BEGIN) ||
             !SetEndOfFile(app->file))
@@ -378,7 +384,8 @@ static void close_app(App *app)
 #endif
 }
 
-static int process_exists(uint32_t pid)
+/* Проверяем созданную копию, ещё не захватившую свою блокировку. */
+static int process_exists(uint32_t pid)//проверяет, существует ли дочерний процесс с указанным PID, чтобы ведущий не запустил вторую копию того же типа, пока первая ещё не успела захватить свою блокировку.
 {
 #ifdef _WIN32
     HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
@@ -407,6 +414,9 @@ static int process_exists(uint32_t pid)
 #endif
 }
 
+/* Вызывается под DATA_LOCK, чтобы PID и состояние слота совпадали. */
+// записывает в журнал событие, номер дочерней копии, её PID и сообщение, а release_slot() 
+// сначала через log_slot() сообщает об освобождении места, затем обнуляет PID и флаг started в общей записи этой копии.
 static void log_slot(App *app, int index, const char *event, const char *message)
 {
     char entry[192];
@@ -421,6 +431,9 @@ static void release_slot(App *app, int index)
     app->shared->children[index] = (ChildSlot){0};
 }
 
+/* Получаем статус ребёнка */
+// collect_child() проверяет, завершилась ли дочерняя копия, при wait = 1 дожидается её завершения, затем проверяет результат, 
+// записывает ошибку в лог при сбое и освобождает место копии.
 static int collect_child(App *app, int index, int wait)
 {
     if (!app->children[index])
@@ -473,6 +486,9 @@ static int collect_child(App *app, int index, int wait)
     unlock_data(app);
     return 1;
 }
+// проверяет место для выбранной дочерней копии (1 или 2) и, если оно занято, 
+// записывает в лог пропуск запуска, а если свободно — запускает копию, сохраняет её 
+// PID и записывает в лог, что место зарезервировано.
 static void spawn_child(App *app, int index)
 {
     int finished = collect_child(app, index, 0);
@@ -491,10 +507,11 @@ static void spawn_child(App *app, int index)
         return;
     }
 
+    /* Новый ведущий может обнаружить слот, оставшийся от прежнего ведущего. */
     if (slot->pid)
         release_slot(app, index);
 
-
+    /* Ребёнок прочитает свой PID после освобождения DATA_LOCK. */
 #ifdef _WIN32
     wchar_t command[32];
     int length = swprintf(command, 32, L"counter --child %d", index + 1);
@@ -531,6 +548,7 @@ static void spawn_child(App *app, int index)
         return;
     }
     if (pid == 0) {
+        /* После fork многопоточного процесса сразу выполняем exec. */
         execl(app->executable, app->executable,
               "--child", index == 0 ? "1" : "2", (char *)NULL);
         _exit(127);
@@ -543,20 +561,22 @@ static void spawn_child(App *app, int index)
              "Child process created. Slot reserved.");
     unlock_data(app);
 }
+// проверяет PID дочерней копии, занимает её место и проверяет счётчик на переполнение. Первая копия прибавляет 10, а вторая умножает счётчик на 2, освобождает блокировку данных и через 
+// две секунды делит текущее значение на 2. Обе копии записывают свои действия в лог.
 static int run_child(App *app, int index)
 {
     lock_data(app);
-    write_log(app, index == 0 ? "START_CHILD1" : "START_CHILD2");
+    write_log(app, index == 0 ? "START_CHILD1" : "START_CHILD2");//сначала записываем
 
     ChildSlot *slot = &app->shared->children[index];
-    if (slot->pid != app->pid || slot->started ||
+    if (slot->pid != app->pid || slot->started ||//затем сверяем свой pid c записью родятиеля проверяем strted и захватывает блокировку своего места
         !file_lock(app, CHILD1_LOCK + index, TRY_LOCK)) {
         write_log(app, "CHILD_NOT_REGISTERED");
         unlock_data(app);
         return EXIT_FAILURE;
     }
     slot->started = 1;//если успещно выставляет =1
-    log_slot(app, index, "SLOT_ACQUIRED", "Child process acquired its slot.");
+    log_slot(app, index, "SLOT_ACQUIRED", "Child process acquired its slot."); //и пишет 
 
     int64_t value = app->shared->counter;
     int overflow = index == 0 ? value > INT64_MAX - 10 :
@@ -566,15 +586,16 @@ static int run_child(App *app, int index)
         write_log(app, "CHILD_OVERFLOW");
         fputs("Counter operation would overflow int64_t\n", stderr);
     } else {
-        app->shared->counter = index == 0 ? value + 10 : value * 2;
+        app->shared->counter = index == 0 ? value + 10 : value * 2;// под защитой данных читает счетчик и проверяет возмонось прибалени и выпояет +10 и в лог попадает ADD10 зачет//копия 2 уможант 2 и пиешт MUL и освобождант data+lock перед сном
         write_log(app, index == 0 ? "ADD10" : "MULTIPLY2");
     }
     unlock_data(app);
 
     if (index == 1 && !overflow) {
+        /* Пока копия спит, другие процессы могут менять счётчик. */
         sleep_ms(CHILD_DELAY_MS);
         lock_data(app);
-        app->shared->counter /= 2;
+        app->shared->counter /= 2;//перед сном выполн
         write_log(app, "DIVIDE2");
         unlock_data(app);
     }
@@ -588,19 +609,19 @@ static int run_child(App *app, int index)
 #ifdef _WIN32
 static DWORD WINAPI timer_thread(LPVOID argument)
 #else
-static void *timer_thread(void *argument)
+static void *timer_thread(void *argument)//в каждом основном экземпляре прибавляет 1 к общему счётчику за каждые прошедшие 300 мс
 #endif
 {
     App *app = argument;
     int leader = 0;
-    uint64_t next_tick = milliseconds() + TICK_MS;
-    uint64_t next_log = 0, next_spawn = 0; 
+    uint64_t next_tick = milliseconds() + TICK_MS;//// когда прибавить 1
+    uint64_t next_log = 0, next_spawn = 0; //// когда записать значение в лог и когда попробовать запустить копии
 
     while (!atomic_load(&app->stop)) {
         uint64_t now = milliseconds();
 
-        if (!leader && file_lock(app, LEADER_LOCK, TRY_LOCK)) {
-            leader = 1;
+        if (!leader && file_lock(app, LEADER_LOCK, TRY_LOCK)) {//Каждый основной экземпляр, который ещё не стал ведущим, пытается захватить LEADER_LOCK
+            leader = 1;//кто успел получает 1//записывает LEADER в лог и назначает ближайшие моменты записи и запуска копий
             next_log = now + LOG_MS;
             next_spawn = now + SPAWN_MS;
             lock_data(app);
@@ -609,7 +630,8 @@ static void *timer_thread(void *argument)
         }
 
         if (now >= next_tick) {
-            uint64_t ticks = (now - next_tick) / TICK_MS + 1;
+            /* Учитываем задержки планировщика ОС */
+            uint64_t ticks = (now - next_tick) / TICK_MS + 1;//обновл счетчитак каждоые 300мс выполняют все экземпляры
             next_tick += ticks * TICK_MS;
             lock_data(app);
             if (ticks > INT64_MAX ||
@@ -622,11 +644,11 @@ static void *timer_thread(void *argument)
             unlock_data(app);
         }
 
-        if (leader) {
+        if (leader) {//проверяет завершение своих детей
             for (int i = 0; i < 2; ++i)
                 collect_child(app, i, 0);
 
-            if (now >= next_log) {
+            if (now >= next_log) {//если наступает пишет COUNTER с текущим значением
                 next_log += ((now - next_log) / LOG_MS + 1) * LOG_MS;
                 lock_data(app);
                 char entry[64];
@@ -634,7 +656,7 @@ static void *timer_thread(void *argument)
                 write_log(app, entry);
                 unlock_data(app);
             }
-            if (now >= next_spawn) {
+            if (now >= next_spawn) {//если наступил то по очереди
                 next_spawn += ((now - next_spawn) / SPAWN_MS + 1) * SPAWN_MS;
                 for (int i = 0; i < 2; ++i)
                     spawn_child(app, i);// 0 1
@@ -652,13 +674,14 @@ static void *timer_thread(void *argument)
             sleep_ms((unsigned)(deadline - now));
     }
 
+    /* До окончания своих копий ведущий сохраняет блокировку. */
     for (int i = 0; i < 2; ++i)
         collect_child(app, i, 1);
 
     return 0;
 }
 
-static int run_main(App *app)
+static int run_main(App *app)//ввод с клавиатуры
 {
     lock_data(app);
     write_log(app, "START_MAIN");
@@ -728,6 +751,9 @@ static int run_main(App *app)
 }
 
 
+// проверяет аргументы запуска, открывает общий счётчик и журнал, при обычном запуске 
+// вызывает run_main(), а при --child 1 или --child 2 — run_child() для выбранной копии, после чего 
+// освобождает ресурсы и возвращает код завершения.
 int main(int argc, char **argv)
 {
     int child = 0;
